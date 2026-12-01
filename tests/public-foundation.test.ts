@@ -4,6 +4,7 @@ import test from "node:test";
 import { isSafeExternalUrl } from "../src/lib/content-links.ts";
 import { foundationInformationRequestSchema } from "../src/lib/validation/schemas.ts";
 import { getSafeDonationHref } from "../src/lib/foundation-donation.ts";
+import { submissionFailureAlertDependencies } from "../src/lib/email/alert-public-submission-failure.ts";
 import * as foundationActions from "../src/app/(public)/foundation/actions.ts";
 import {
   NEUTRAL_FOUNDATION_INFORMATION_REQUEST_RESULT,
@@ -200,6 +201,28 @@ test("submitFoundationInformationRequest sends a notification and returns neutra
   assert.equal(notifyCalls[0]?.submitterName, validInput.name);
   assert.equal(notifyCalls[0]?.nonprofitName, "Tau Sigma Charity Foundation");
   assert.equal(notifyCalls[0]?.message, validInput.message);
+});
+
+test("foundation delivery failure returns an error and alerts the site owner", async (context) => {
+  const previousKey = process.env.RESEND_API_KEY;
+  process.env.RESEND_API_KEY = "test-key";
+  context.after(() => {
+    if (previousKey === undefined) delete process.env.RESEND_API_KEY;
+    else process.env.RESEND_API_KEY = previousKey;
+  });
+  context.mock.method(console, "error", () => {});
+  context.mock.method(foundationInformationRequestActionDependencies, "headers", async () => createHeaders());
+  context.mock.method(foundationInformationRequestActionDependencies, "checkRateLimit", async () => ({ success: true }));
+  context.mock.method(foundationInformationRequestActionDependencies, "getCurrentChapter", async () => ({ name: "Tau Sigma", chapterSlug: "root" }) as never);
+  context.mock.method(foundationInformationRequestActionDependencies, "sendFoundationInformationRequestNotification", async () => ({
+    submitterError: null, adminError: new Error("mail unavailable"),
+  }));
+  const send = context.mock.method(submissionFailureAlertDependencies, "send", async () => ({ error: null }));
+
+  const result = await foundationActions.submitFoundationInformationRequest(validInput);
+  assert.equal(result.success, false);
+  assert.equal(send.mock.callCount(), 1);
+  assert.equal(send.mock.calls[0]!.arguments[1], "josephfenderson@gmail.com");
 });
 
 test("isSafeExternalUrl accepts internal paths and https URLs (reused from Task 3)", () => {

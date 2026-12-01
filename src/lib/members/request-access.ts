@@ -1,5 +1,6 @@
 import { verifyRootRosterMember } from "@/lib/roster/verify-root-member";
 import { createAdminClient } from "@/lib/supabase/admin";
+import { alertPublicSubmissionFailure } from "@/lib/email/alert-public-submission-failure";
 
 export type RequestRootMemberAccessInput = {
   chapterId: string;
@@ -99,6 +100,7 @@ export async function requestRootMemberAccess(
       console.error("[request-access] Auth invite failed.", {
         code: getErrorCode(inviteError),
       });
+      await alertPublicSubmissionFailure({ form: "Member access request", stage: "send account invitation", error: inviteError });
     }
     return { created: false };
   }
@@ -119,6 +121,7 @@ export async function requestRootMemberAccess(
       console.error("[request-access] Atomic roster claim failed.", {
         code: getErrorCode(claimError),
       });
+      await alertPublicSubmissionFailure({ form: "Member access request", stage: "claim roster account", error: claimError });
     }
     await deleteInvitedUser(admin, userId);
     return { created: false };

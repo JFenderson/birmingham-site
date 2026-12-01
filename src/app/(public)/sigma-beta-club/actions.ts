@@ -9,6 +9,7 @@ import {
   sigmaBetaReferralLabels,
   type SigmaBetaInterestInput,
 } from "@/lib/validation/schemas";
+import { alertPublicSubmissionFailure } from "@/lib/email/alert-public-submission-failure";
 
 export type SigmaBetaInterestResult =
   | { success: true; message: string }
@@ -83,12 +84,18 @@ export async function submitSigmaBetaInterest(
     return { success: false, error: "Please check the form and try again." };
   }
 
-  const chapter = await sigmaBetaInterestActionDependencies.getCurrentChapter();
+  let chapter;
+  try {
+    chapter = await sigmaBetaInterestActionDependencies.getCurrentChapter();
+  } catch (error) {
+    await alertPublicSubmissionFailure({ form: "Sigma Beta interest", stage: "resolve chapter", error });
+    return { success: false, error: "We couldn't save your interest form right now. Please try again later." };
+  }
 
   try {
     await sigmaBetaInterestActionDependencies.storeSigmaBetaInterest(chapter.chapterId, parsed.data);
   } catch (error) {
-    console.error("[sigma-beta-interest] storage failed", error);
+    await alertPublicSubmissionFailure({ form: "Sigma Beta interest", stage: "save submission", error });
     return { success: false, error: "We couldn't save your interest form right now. Please try again later." };
   }
 

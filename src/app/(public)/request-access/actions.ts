@@ -6,6 +6,7 @@ import { requestRootMemberAccess } from "@/lib/members/request-access";
 import { getTrustedSiteOrigin } from "@/lib/security/redirects";
 import { ROOT_SLUG } from "@/lib/tenant/constants";
 import { getTenantContext } from "@/lib/tenant/resolve-chapter";
+import { alertPublicSubmissionFailure } from "@/lib/email/alert-public-submission-failure";
 import {
   requestAccessSchema,
   type RequestAccessInput,
@@ -83,14 +84,18 @@ export async function requestMemberAccess(
   if (!siteOrigin) return NEUTRAL_REQUEST_ACCESS_RESULT;
   const redirectTo = `${siteOrigin}/auth/confirm?next=${encodeURIComponent("/accept-invite")}`;
 
-  await requestAccessActionDependencies.requestRootMemberAccess({
-    chapterId,
-    email: parsed.data.email,
-    fullName: parsed.data.fullName,
-    lastName: parsed.data.lastName,
-    membershipNumber: parsed.data.membershipNumber,
-    redirectTo,
-  });
+  try {
+    await requestAccessActionDependencies.requestRootMemberAccess({
+      chapterId,
+      email: parsed.data.email,
+      fullName: parsed.data.fullName,
+      lastName: parsed.data.lastName,
+      membershipNumber: parsed.data.membershipNumber,
+      redirectTo,
+    });
+  } catch (error) {
+    await alertPublicSubmissionFailure({ form: "Member access request", stage: "submit access request", error });
+  }
 
   return NEUTRAL_REQUEST_ACCESS_RESULT;
 }

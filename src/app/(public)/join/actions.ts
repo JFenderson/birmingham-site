@@ -4,6 +4,7 @@ import { headers } from "next/headers";
 import { getTenantContext } from "@/lib/tenant/resolve-chapter";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { submitApplication } from "@/lib/intake/submit-application";
+import { alertPublicSubmissionFailure } from "@/lib/email/alert-public-submission-failure";
 import { intakeFormSchema, type IntakeFormInput } from "@/lib/validation/schemas";
 
 export type SubmitIntakeResult =
@@ -29,8 +30,14 @@ export async function submitIntakeForm(
     return { success: false, error: "Please check the form and try again." };
   }
 
-  const { chapterId } = await getTenantContext();
-  const { error } = await submitApplication(chapterId, parsed.data);
+  let error;
+  try {
+    const { chapterId } = await getTenantContext();
+    ({ error } = await submitApplication(chapterId, parsed.data));
+  } catch (caught) {
+    await alertPublicSubmissionFailure({ form: "Membership interest", stage: "submit form", error: caught });
+    return { success: false, error: "Something went wrong submitting your form." };
+  }
 
   if (error) {
     return { success: false, error };

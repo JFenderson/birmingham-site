@@ -12,6 +12,7 @@ import { estimateStepsFromMiles, initiativeSubmissionSchema } from "@/lib/initia
 import { checkRateLimit } from "@/lib/rate-limit";
 import { validateUploadFile } from "@/lib/security/file-signature";
 import { sendInitiativeSubmissionNotification } from "@/lib/email/send-initiative-notification";
+import { alertPublicSubmissionFailure } from "@/lib/email/alert-public-submission-failure";
 
 const MAX_FILE_BYTES = 8 * 1024 * 1024;
 const TYPES = new Set([
@@ -34,28 +35,48 @@ export async function prepareInitiativeUpload(raw: Record<string, unknown>, file
   if (!parsed.success) return { error: "Please complete all required fields." };
   const durationMinutes = (parsed.data.durationHours ?? 0) * 60 + (parsed.data.durationMinutes ?? 0);
   if (durationMinutes > 1440) return { error: "Time spent cannot be more than 24 hours." };
-  const { chapterId } = await getTenantContext();
   const id = crypto.randomUUID();
+  try {
+  const { chapterId } = await getTenantContext();
   const path = `${chapterId}/${id}/evidence`;
   const admin = createAdminClient();
   const { data: signed, error: signedError } = await admin.storage.from("initiative-evidence").createSignedUploadUrl(path);
-  if (signedError || !signed?.token) return { error: "We could not prepare a secure proof upload." };
+  if (signedError || !signed?.token) {
+    await alertPublicSubmissionFailure({ form: "Initiative tracker", stage: "prepare signed upload", reference: id, error: signedError });
+    return { error: "We could not prepare a secure proof upload." };
+  }
   const { error } = await (admin as any).from("public_upload_intents").insert({
     id, chapter_id: chapterId, kind: "initiative", payload: parsed.data,
     uploads: [{ name: "evidence", path }], expires_at: new Date(Date.now() + 30 * 60_000).toISOString(),
   });
-  if (error) return { error: "We could not prepare your submission." };
+  if (error) {
+    await alertPublicSubmissionFailure({ form: "Initiative tracker", stage: "save upload intent", reference: id, error });
+    return { error: "We could not prepare your submission." };
+  }
   return { id, path, token: signed.token };
+  } catch (error) {
+    await alertPublicSubmissionFailure({ form: "Initiative tracker", stage: "prepare submission", reference: id, error });
+    return { error: "We could not prepare your submission." };
+  }
 }
 
 export async function finalizeInitiativeUpload(id: string): Promise<{ error?: string; success?: true }> {
   if (!/^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(id)) return { error: "Invalid submission." };
+  try {
   const admin = createAdminClient();
-  const { data: intent } = await (admin as any).from("public_upload_intents")
+  const { data: intent, error: intentError } = await (admin as any).from("public_upload_intents")
     .select("chapter_id, payload, uploads, expires_at, finalized_at").eq("id", id).eq("kind", "initiative").maybeSingle();
+  if (intentError) {
+    await alertPublicSubmissionFailure({ form: "Initiative tracker", stage: "load upload intent", reference: id, error: intentError });
+    return { error: "We could not verify your upload session. Please try again." };
+  }
   const upload = intent?.uploads?.[0] as { path?: string } | undefined;
   if (!intent || intent.finalized_at || new Date(intent.expires_at).getTime() < Date.now() || !upload?.path) return { error: "This upload session expired. Please start again." };
   const { data: blob, error: downloadError } = await admin.storage.from("initiative-evidence").download(upload.path);
+  if (downloadError) {
+    await alertPublicSubmissionFailure({ form: "Initiative tracker", stage: "download upload", reference: id, error: downloadError });
+    return { error: "We could not verify the proof file. Please try again." };
+  }
   const verifiedType = !downloadError && blob ? await validateUploadFile(new File([blob], "evidence", { type: blob.type }), ["image/jpeg", "image/png", "image/webp", "application/pdf"], MAX_FILE_BYTES) : null;
   if (!verifiedType) {
     await admin.storage.from("initiative-evidence").remove([upload.path]);
@@ -80,12 +101,19 @@ export async function finalizeInitiativeUpload(id: string): Promise<{ error?: st
     evidence_path: upload.path, evidence_content_type: verifiedType, evidence_size_bytes: blob!.size,
   });
   if (error) {
+    await alertPublicSubmissionFailure({ form: "Initiative tracker", stage: "save submission", reference: id, error });
     await admin.storage.from("initiative-evidence").remove([upload.path]);
     return { error: "Could not save the submission." };
   }
-  await (admin as any).from("public_upload_intents").update({ finalized_at: new Date().toISOString() }).eq("id", id);
+  const { error: finalizationError } = await (admin as any).from("public_upload_intents")
+    .update({ finalized_at: new Date().toISOString() }).eq("id", id);
+  if (finalizationError) console.error("[initiative] upload intent finalization failed", { submissionId: id, error: finalizationError });
   await sendInitiativeSubmissionNotification(value.data);
   return { success: true };
+  } catch (error) {
+    await alertPublicSubmissionFailure({ form: "Initiative tracker", stage: "finalize submission", reference: id, error });
+    return { error: "Could not save the submission." };
+  }
 }
 
 export async function submitInitiative(formData: FormData) {
@@ -129,7 +157,10 @@ export async function submitInitiative(formData: FormData) {
   const upload = await admin.storage
     .from("initiative-evidence")
     .upload(path, file, { contentType: detectedType, upsert: false });
-  if (upload.error) return { error: "Could not save the proof file." };
+  if (upload.error) {
+    await alertPublicSubmissionFailure({ form: "Initiative tracker", stage: "save proof file", error: upload.error });
+    return { error: "Could not save the proof file." };
+  }
   const value = parsed.data;
   const submittedSteps = value.initiative === "steps" ? value.steps : undefined;
   // The generated Supabase types are refreshed from migrations in deployment; this
@@ -164,9 +195,21 @@ export async function submitInitiative(formData: FormData) {
     cleanup_token_hash: crypto.createHash("sha256").update(token).digest("hex"),
   });
   if (error) {
+    await alertPublicSubmissionFailure({ form: "Initiative tracker", stage: "save submission", error });
     await admin.storage.from("initiative-evidence").remove([path]);
     return { error: "Could not save the submission." };
   }
   await sendInitiativeSubmissionNotification(value);
   return { success: true, token };
+}
+
+export async function reportInitiativeUploadFailure(id: string) {
+  if (!/^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(id)) return;
+  const admin = createAdminClient();
+  const { data: intent } = await (admin as any).from("public_upload_intents")
+    .select("id, finalized_at, expires_at").eq("id", id).eq("kind", "initiative").maybeSingle();
+  if (!intent || intent.finalized_at || new Date(intent.expires_at).getTime() < Date.now()) return;
+  const { success } = await checkRateLimit(`submission-failure-alert:initiative:${id}`, { limit: 1, windowMs: 60 * 60_000 });
+  if (!success) return;
+  await alertPublicSubmissionFailure({ form: "Initiative tracker", stage: "browser upload", reference: id });
 }
