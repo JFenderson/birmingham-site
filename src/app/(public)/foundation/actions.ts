@@ -8,6 +8,7 @@ import {
   foundationInformationRequestSchema,
   type FoundationInformationRequestInput,
 } from "@/lib/validation/schemas";
+import { alertPublicSubmissionFailure } from "@/lib/email/alert-public-submission-failure";
 
 export type FoundationInformationRequestResult =
   | { success: true; message: string }
@@ -80,10 +81,18 @@ export async function submitFoundationInformationRequest(
     return { success: false, error: "Please check the form and try again." };
   }
 
-  const chapter = await foundationInformationRequestActionDependencies.getCurrentChapter();
+  let chapter;
+  try {
+    chapter = await foundationInformationRequestActionDependencies.getCurrentChapter();
+  } catch (error) {
+    await alertPublicSubmissionFailure({ form: "Foundation inquiry", stage: "resolve chapter", error });
+    return { success: false, error: "We could not deliver your inquiry. Please try again later." };
+  }
 
-  const { submitterError, adminError } =
-    await foundationInformationRequestActionDependencies.sendFoundationInformationRequestNotification(
+  let submitterError: unknown;
+  let adminError: unknown;
+  try {
+    const result = await foundationInformationRequestActionDependencies.sendFoundationInformationRequestNotification(
       {
         to: parsed.data.email,
         submitterName: parsed.data.name,
@@ -94,12 +103,22 @@ export async function submitFoundationInformationRequest(
         message: parsed.data.message,
       },
     );
+    submitterError = result.submitterError;
+    adminError = result.adminError;
+  } catch (error) {
+    await alertPublicSubmissionFailure({ form: "Foundation inquiry", stage: "deliver inquiry to chapter", error });
+    return { success: false, error: "We could not deliver your inquiry. Please try again later." };
+  }
 
   if (submitterError || adminError) {
     console.error("[foundation-information-request] notification failed", {
       submitterError,
       adminError,
     });
+    if (adminError) {
+      await alertPublicSubmissionFailure({ form: "Foundation inquiry", stage: "deliver inquiry to chapter", error: adminError });
+      return { success: false, error: "We could not deliver your inquiry. Please try again later." };
+    }
   }
 
   return NEUTRAL_FOUNDATION_INFORMATION_REQUEST_RESULT;

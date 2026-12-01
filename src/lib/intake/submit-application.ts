@@ -1,4 +1,5 @@
 import { sendInterestFormNotifications } from "../email/send-intake-notification.ts";
+import { alertPublicSubmissionFailure } from "../email/alert-public-submission-failure.ts";
 import { createAdminClient } from "../supabase/admin.ts";
 import {
   getInterestFormTypeLabel,
@@ -38,9 +39,19 @@ export async function submitApplication(
 ): Promise<{ error: string | null }> {
   const admin = submitApplicationDependencies.createAdminClient();
   const formTypeLabel = getInterestFormTypeLabel(data.formType);
-  const { error } = await admin
-    .from("prospective_members")
-    .insert(buildProspectiveMemberInsert(chapterId, data));
+  let error;
+  try {
+    ({ error } = await admin
+      .from("prospective_members")
+      .insert(buildProspectiveMemberInsert(chapterId, data)));
+  } catch (caught) {
+    await alertPublicSubmissionFailure({ form: "Membership interest", stage: "save submission", error: caught });
+    return { error: "Something went wrong submitting your form." };
+  }
+
+  if (error) {
+    await alertPublicSubmissionFailure({ form: "Membership interest", stage: "save submission", error });
+  }
 
   if (!error) {
     let chapterName = "";

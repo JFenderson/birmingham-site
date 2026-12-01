@@ -11,7 +11,7 @@ import {
   SCHOLARSHIP_FILES,
   type ScholarshipFileName,
 } from "@/lib/scholarship/application";
-import { finalizeScholarshipApplication, prepareScholarshipApplication } from "./actions";
+import { finalizeScholarshipApplication, prepareScholarshipApplication, reportScholarshipUploadFailure } from "./actions";
 
 type SelectedFile = { name: ScholarshipFileName; file: File; contentType: string };
 
@@ -37,6 +37,8 @@ export function ScholarshipApplicationForm() {
   async function submit(form: FormData) {
     setSubmitting(true);
     setMessage("");
+    let preparedId: string | null = null;
+    let uploadingFile: ScholarshipFileName | null = null;
     try {
       const files: SelectedFile[] = [];
       for (const required of SCHOLARSHIP_FILES) {
@@ -62,9 +64,11 @@ export function ScholarshipApplicationForm() {
         setMessage(prepared.error);
         return;
       }
+      preparedId = prepared.id;
 
       const browser = createClient();
       for (const upload of prepared.uploads) {
+        uploadingFile = upload.name;
         const selected = files.find((entry) => entry.name === upload.name);
         if (!selected) {
           setMessage("Please select every required document.");
@@ -77,10 +81,15 @@ export function ScholarshipApplicationForm() {
           { contentType: selected.contentType },
         );
         if (error) {
+          console.error("[scholarship] browser upload failed", { file: upload.name, code: error.name, message: error.message });
+          try { await reportScholarshipUploadFailure(prepared.id, upload.name); } catch (reportError) {
+            console.error("[scholarship] could not report browser upload failure", reportError);
+          }
           setMessage("We could not upload one of your documents. Please try again.");
           return;
         }
       }
+      uploadingFile = null;
 
       const result = await finalizeScholarshipApplication(prepared.id);
       if (result.error) {
@@ -88,7 +97,13 @@ export function ScholarshipApplicationForm() {
         return;
       }
       setSubmitted(true);
-    } catch {
+    } catch (error) {
+      console.error("[scholarship] submission failed unexpectedly", error);
+      if (preparedId && uploadingFile) {
+        try { await reportScholarshipUploadFailure(preparedId, uploadingFile); } catch (reportError) {
+          console.error("[scholarship] could not report browser upload failure", reportError);
+        }
+      }
       setMessage("We could not submit the application. Please try again.");
     } finally {
       setSubmitting(false);

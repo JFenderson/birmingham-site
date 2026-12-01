@@ -19,6 +19,7 @@ import {
 } from "@/lib/scholarship/application";
 import { validateEssayFile } from "@/lib/scholarship/validate-essay-file";
 import { sendScholarshipNotification } from "@/lib/email/send-scholarship-notification";
+import { alertPublicSubmissionFailure } from "@/lib/email/alert-public-submission-failure";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { validateUploadFile, type AllowedFileType } from "@/lib/security/file-signature";
 
@@ -56,8 +57,9 @@ export async function prepareScholarshipApplication(rawInput: Record<string, unk
   const validFiles = validateFileList(files);
   if (!parsed.success || !validFiles) return { error: "Please complete all required fields and choose valid files within the stated size limits." };
 
-  const { chapterId } = await getTenantContext();
   const id = crypto.randomUUID();
+  try {
+  const { chapterId } = await getTenantContext();
   const admin = createAdminClient();
   const uploads: StoredUpload[] = validFiles.map(({ name, extension, contentType }) => ({
     name,
@@ -68,27 +70,53 @@ export async function prepareScholarshipApplication(rawInput: Record<string, unk
     const { data, error } = await admin.storage.from(SCHOLARSHIP_BUCKET).createSignedUploadUrl(upload.path);
     return { ...upload, token: data?.token, error };
   }));
-  if (signed.some((entry) => entry.error || !entry.token)) return { error: "We could not prepare secure document uploads." };
+  const failedUploads = signed.filter((entry) => entry.error || !entry.token);
+  if (failedUploads.length) {
+    const failed = failedUploads[0]!;
+    await alertPublicSubmissionFailure({
+      form: "Scholarship", stage: `prepare signed upload: ${failed.name}`,
+      reference: id, error: failed.error ?? new Error("No upload token returned"),
+    });
+    return { error: "We could not prepare secure document uploads." };
+  }
   const { error } = await (admin as any).from("public_upload_intents").insert({
     id, chapter_id: chapterId, kind: "scholarship", payload: parsed.data, uploads,
     expires_at: new Date(Date.now() + 30 * 60_000).toISOString(),
   });
-  if (error) return { error: "We could not prepare your application." };
+  if (error) {
+    await alertPublicSubmissionFailure({ form: "Scholarship", stage: "save upload intent", reference: id, error });
+    return { error: "We could not prepare your application." };
+  }
   return { id, uploads: signed.map(({ name, path, token }) => ({ name, path, token: token! })) };
+  } catch (error) {
+    await alertPublicSubmissionFailure({ form: "Scholarship", stage: "prepare application", reference: id, error });
+    return { error: "We could not prepare your application." };
+  }
 }
 
 export async function finalizeScholarshipApplication(id: string): Promise<{ error?: string; success?: true }> {
   if (!/^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(id)) return { error: "Invalid application." };
   if (!isScholarshipOpen()) return { error: `Scholarship applications closed ${SCHOLARSHIP_DEADLINE_LABEL}.` };
+  try {
   const admin = createAdminClient();
-  const { data: intent } = await (admin as any).from("public_upload_intents")
+  const { data: intent, error: intentError } = await (admin as any).from("public_upload_intents")
     .select("chapter_id, payload, uploads, expires_at, finalized_at").eq("id", id).eq("kind", "scholarship").maybeSingle();
+  if (intentError) {
+    await alertPublicSubmissionFailure({ form: "Scholarship", stage: "load upload intent", reference: id, error: intentError });
+    return { error: "We could not verify your upload session. Please try again." };
+  }
   if (!intent || intent.finalized_at || new Date(intent.expires_at).getTime() < Date.now()) return { error: "This upload session expired. Please start again." };
 
   const files: Record<string, string> = {};
   for (const upload of intent.uploads as StoredUpload[]) {
     const { data: blob, error } = await admin.storage.from(SCHOLARSHIP_BUCKET).download(upload.path);
-    if (error || !blob) return { error: "Every required document must finish uploading before submission." };
+    if (error || !blob) {
+      await alertPublicSubmissionFailure({
+        form: "Scholarship", stage: `download upload: ${upload.name}`,
+        reference: id, error: error ?? new Error("No file returned"),
+      });
+      return { error: "Every required document must finish uploading before submission." };
+    }
     const file = new File([blob], upload.path, { type: blob.type });
     const allowed: readonly AllowedFileType[] = upload.name === "photograph"
       ? ["image/jpeg", "image/png"]
@@ -116,8 +144,36 @@ export async function finalizeScholarshipApplication(id: string): Promise<{ erro
     },
     essays: null, essay_file_path: files.essay, files,
   });
-  if (error) return { error: "We could not submit your application. Please try again." };
-  await (admin as any).from("public_upload_intents").update({ finalized_at: new Date().toISOString() }).eq("id", id);
-  await sendScholarshipNotification({ applicantEmail: payload.data.email, applicantName: payload.data.legalName, applicationId: id });
+  if (error) {
+    await alertPublicSubmissionFailure({ form: "Scholarship", stage: "save application", reference: id, error });
+    return { error: "We could not submit your application. Please try again." };
+  }
+  const { error: finalizationError } = await (admin as any).from("public_upload_intents")
+    .update({ finalized_at: new Date().toISOString() }).eq("id", id);
+  if (finalizationError) {
+    console.error("[scholarship] upload intent finalization failed", {
+      applicationId: id, code: finalizationError.code, message: finalizationError.message,
+    });
+  }
+  try {
+    await sendScholarshipNotification({ applicantEmail: payload.data.email, applicantName: payload.data.legalName, applicationId: id });
+  } catch (notificationError) {
+    console.error("[scholarship] notification failed after application was saved", { applicationId: id, error: notificationError });
+  }
   return { success: true };
+  } catch (error) {
+    await alertPublicSubmissionFailure({ form: "Scholarship", stage: "finalize application", reference: id, error });
+    return { error: "We could not submit your application. Please try again." };
+  }
+}
+
+export async function reportScholarshipUploadFailure(id: string, name: ScholarshipFileName) {
+  if (!/^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(id) || !SCHOLARSHIP_FILES.some((file) => file.name === name)) return;
+  const admin = createAdminClient();
+  const { data: intent } = await (admin as any).from("public_upload_intents")
+    .select("id, finalized_at, expires_at").eq("id", id).eq("kind", "scholarship").maybeSingle();
+  if (!intent || intent.finalized_at || new Date(intent.expires_at).getTime() < Date.now()) return;
+  const { success } = await checkRateLimit(`submission-failure-alert:scholarship:${id}`, { limit: 1, windowMs: 60 * 60_000 });
+  if (!success) return;
+  await alertPublicSubmissionFailure({ form: "Scholarship", stage: `browser upload: ${name}`, reference: id });
 }

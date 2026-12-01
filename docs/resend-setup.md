@@ -29,3 +29,13 @@ intake flow also sends an applicant receipt after a successful
 
 Delivery failures never roll back the saved form submission. If the chapter
 name lookup fails, the emails still send with a neutral chapter fallback.
+
+Technical failures that prevent a public program submission or member access
+request from being saved or delivered send a separate alert to
+`josephfenderson@gmail.com`. The alert names
+the form, failed stage, time, provider error code, and a random reference. It does
+not include applicant answers or uploaded files. Validation, honeypot, and
+rate-limit responses do not send alerts. Browser upload failures report through
+the server after a valid upload intent is created. The failure alert uses the
+same `RESEND_API_KEY` and `EMAIL_FROM` as other transactional mail, so a Resend
+outage also prevents delivery of these alerts; the server logs that failure.
